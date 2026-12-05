@@ -314,22 +314,85 @@ internal object NavigationFrame {
     // A maneuver is always a complete frame. Partial ASR results must not share this path.
     fun result(sid: String, text: String) = JSONObject().put("sid", sid).put("mode", 3).put("status", 1)
         .put("content", JSONObject().put("source_transcript", text))
-    fun isGrid(text: String): Boolean = text.split('\n').let { it.size == 5 && it.all { row -> row.length == 20 } }
+    fun isGrid(text: String): Boolean =
+        text.split('\n').let { rows ->
+            rows.size == 5 &&
+                rows.all { row ->
+                    row.length == 20 &&
+                        row.none { ch -> ch.isSurrogate() || Character.isISOControl(ch) }
+                }
+        }
+
     private fun grid(): Array<CharArray> = Array(5) { CharArray(20) { '　' } }
-    private fun put(rows: Array<CharArray>, text: String, x: Int, y: Int) {
-        text.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ').take(20 - x).forEachIndexed { i, c ->
-            rows[y][x + i] = when (c) { ' ' -> '　'; in '!'..'~' -> (c.code + 0xfee0).toChar(); else -> c }
+
+    private fun toGridCellChar(codePoint: Int): Char? {
+        if (
+            codePoint == ' '.code ||
+                codePoint == '\n'.code ||
+                codePoint == '\r'.code ||
+                codePoint == '\t'.code ||
+                codePoint == 0x00a0 ||
+                codePoint == 0x3000
+        ) {
+            return '　'
+        }
+        if (
+            codePoint > 0xffff ||
+                Character.isISOControl(codePoint) ||
+                codePoint in 0x200b..0x200f ||
+                codePoint in 0xfe00..0xfe0f ||
+                codePoint == 0xfeff
+        ) {
+            return null
+        }
+        val category = Character.getType(codePoint).toByte()
+        if (
+            category == Character.NON_SPACING_MARK ||
+                category == Character.ENCLOSING_MARK ||
+                category == Character.COMBINING_SPACING_MARK ||
+                category == Character.FORMAT ||
+                category == Character.SURROGATE ||
+                category == Character.PRIVATE_USE ||
+                category == Character.UNASSIGNED
+        ) {
+            return null
+        }
+        return when (codePoint) {
+            in '!'.code..'~'.code -> (codePoint + 0xfee0).toChar()
+            '·'.code, '•'.code -> '．'
+            '—'.code, '–'.code, '―'.code -> '－'
+            '“'.code, '”'.code -> '＂'
+            '‘'.code, '’'.code -> '＇'
+            else -> codePoint.toChar()
         }
     }
+
+    private fun put(rows: Array<CharArray>, text: String, x: Int, y: Int) {
+        if (y !in rows.indices || x >= 20) return
+        var col = x.coerceAtLeast(0)
+        val iterator = text.codePoints().iterator()
+        while (iterator.hasNext() && col < 20) {
+            val cell = toGridCellChar(iterator.nextInt()) ?: continue
+            rows[y][col++] = cell
+        }
+    }
+
     private fun text(rows: Array<CharArray>) = rows.joinToString("\n") { String(it) }
+
     fun status(title: String, detail: String = ""): String = grid().let {
         put(it, title, 2, 1); put(it, detail, 2, 3); text(it)
     }
+
     fun render(direction: String, meters: Int, roadLabel: String = ""): String {
         val left = listOf("  █    ", " █     ", "██████ ", " █   █ ", "  █  █ ")
+        val keepLeft = listOf(" █     ", "███    ", " █ █   ", "   █   ", "   █   ")
         val arrow = when (direction) {
             "좌회전", "좌전방", "좌후방" -> left
             "우회전", "우전방", "우후방" -> left.map { it.reversed() }
+            "좌측 유지" -> keepLeft
+            "우측 유지" -> keepLeft.map { it.reversed() }
+            "회전교차로" -> listOf("  ███  ", " █   █ ", " █   █ ", "  ███  ", "   █   ")
+            "도착" -> listOf("  ███  ", " █ █ █ ", "  ███  ", "   █   ", "  ███  ")
             "유턴" -> listOf("  ████ ", " █   █ ", " █   █ ", "███  █ ", " █   █ ")
             "직진" -> listOf("   █   ", "  ███  ", " █████ ", "   █   ", "   █   ")
             else -> List(5) { "       " }

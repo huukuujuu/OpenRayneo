@@ -20,7 +20,7 @@ import org.json.JSONObject
 @Composable
 internal fun VoiceSettingsScreen(model: AppModel, actions: UiActions) {
     val drafts = model.formDrafts
-    val voiceKeys = listOf("asrEngine", "asrKey", "asrUrl", "asrModelWake", "asrModelLive", "asrModelBatch", "vpuSelfShare", "alwaysOnDual", "asrLanguage", "nativeAutoAnswer", "audioChannel", "speakerThreshold", "memoryPrompt", "memoryAutoSummary", "answerClearSeconds", "nativeIdleCloseSeconds", "answerMaxChars", "glassesVoiceGate", "selfVoiceMarginDb", "selfVoiceFloorDb", "selfVoiceHoldMs", "bargeInLevelDb", "bargeInMinMs", "asrKeepLoaded")
+    val voiceKeys = listOf("asrEngine", "asrKey", "asrUrl", "asrModelWake", "asrModelLive", "asrModelBatch", "vpuSelfShare", "alwaysOnDual", "asrLanguage", "nativeAutoAnswer", "audioChannel", "speakerThreshold", "selfVoiceAutoLearn", "memoryPrompt", "memoryAutoSummary", "answerClearSeconds", "nativeIdleCloseSeconds", "answerMaxChars", "glassesVoiceGate", "selfVoiceMarginDb", "selfVoiceFloorDb", "selfVoiceHoldMs", "bargeInLevelDb", "bargeInMinMs", "asrKeepLoaded")
     var error by remember { mutableStateOf<String?>(null) }
     var advanced by rememberSaveable { mutableStateOf(false) }
     fun save() {
@@ -107,8 +107,12 @@ internal fun VoiceSettingsScreen(model: AppModel, actions: UiActions) {
             }
             Note("켜면 깨울 때 기다림이 없지만 메모리를 계속 씁니다(최대 약 700MB).")
             SectionLabel("목소리 등록")
-            Note("새 기록은 채널 1/2로만 구분합니다(종일 기록은 골전도 표시로 '나'). 아래 값은 목소리 등록과 예전 기록을 다시 받아 적을 때만 씁니다.")
-            VoiceField(model, "speakerThreshold", "내 목소리 인정 기준 (0~1, 기본 0.7, 낮출수록 '나'로 잘 잡음)", "0.7")
+            Note("새 기록은 채널 1/2로만 구분합니다(종일 기록은 골전도 표시로 '나', 깨우기 대화는 '나'). 아래 값은 목소리 등록과 예전 기록을 다시 받아 적을 때만 씁니다.")
+            VoiceField(model, "speakerThreshold", "내 목소리 인정 기준 (0~1, 기본 0.5, 낮출수록 '나'로 잘 잡음)", SpeakerEngine.DEFAULT_THRESHOLD.toString())
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(drafts[SelfVoiceLearning.KEY] != "false", { drafts[SelfVoiceLearning.KEY] = it.toString() }); Text("Hey RayNeo 깨우기 대화로 내 목소리 자동 갱신")
+            }
+            Note("깨우기 대화는 '나'로 기록합니다. 대화가 끝날 때마다 휴대폰 안에서 목소리 특징을 뽑아, 프로필이 없으면 같은 목소리가 10초·3구간 이상 쌓일 때 만들고, 있으면 프로필과 0.50 이상 비슷한 구간만 최대 10개 보탭니다. 직접 등록한 목소리는 바꾸지 않고, 목소리 데이터는 휴대폰 밖으로 나가지 않습니다. 다음 기록부터 적용됩니다.")
             VoiceField(model, "audioChannel", "목소리 등록에 쓸 마이크 (1 입가 · 2 바깥)", "1")
             SectionLabel("2채널 기록: 바깥 마이크에서 내 말 지우기 (실시간·종일 기록)")
             GateSlider(drafts, "selfVoiceMarginDb", "본인 판단 기준 (입가 마이크가 더 커야 하는 정도)", 6f, 0f..20f, 19, { if (it < 0.5f) "끔" else "${it.toInt()} dB" },
@@ -207,7 +211,7 @@ internal fun VoiceProfilesScreen(model: AppModel) {
             ToolButton(onClick = { model.service().conversations.saveEnrollment(self?.name ?: "나", true, self?.contactUri, confirmAllSamples = confirmed) }, enabled = !state.stopping && (state.enrollmentReady || state.enrollmentCanConfirm && confirmed)) { Text("내 목소리 저장") }
             TextButton(onClick = { model.service().conversations.stop() }) { Text("등록 중지") }
         } else ToolButton(onClick = { model.attempt { model.service().startConversation(ConversationMode.ENROLL, ConversationSource.REALTIME, self) } },
-            enabled = !state.running && state.modelReady && model.state.glasses.link.phase == LinkPhase.FULL) { Text(if (self?.samples?.isNotEmpty() == true) "내 목소리 다시 등록" else "내 목소리 등록") }
+            enabled = !state.running && state.modelReady && model.state.glasses.link.phase == LinkPhase.FULL) { Text(if (self?.references?.isNotEmpty() == true) "내 목소리 다시 등록" else "내 목소리 등록") }
         Note(state.status)
         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         state.people.filter { it.mergedInto == null }.forEach { person ->
@@ -215,7 +219,13 @@ internal fun VoiceProfilesScreen(model: AppModel) {
                 Column(Modifier.padding(16.dp)) {
                     Text(person.name + if (person.self) " · 나" else "", style = MaterialTheme.typography.titleMedium)
                     if (person.unnamed) Note("이름 없음")
-                    Note(if (person.samples.isEmpty()) "목소리 없음" else "목소리 등록됨")
+                    Note(when {
+                        person.samples.isNotEmpty() && person.autoSamples.isNotEmpty() -> "목소리 등록됨 · 자동 학습 ${person.autoSamples.size}개"
+                        person.samples.isNotEmpty() -> "목소리 등록됨"
+                        person.autoSamples.isNotEmpty() -> "깨우기 대화에서 자동 학습 ${person.autoSamples.size}개"
+                        person.autoPending.isNotEmpty() -> "자동 학습 준비 중 (${"%.0f".format(person.autoPending.sumOf { it.seconds.toDouble() })}초 모음)"
+                        else -> "목소리 없음"
+                    })
                     if (person.contactUri != null) Note("선택한 연락처와 연결됨")
                     Row {
                         TextButton(onClick = { rename = person }) { Text("이름 지정") }
@@ -223,7 +233,10 @@ internal fun VoiceProfilesScreen(model: AppModel) {
                         TextButton(onClick = { split = person }) { Text("분리") }
                     }
                     TextButton(onClick = { history = person }) { Text("지난 기록에서 이 사람 말 고르기") }
-                    if (person.samples.isNotEmpty()) TextButton(onClick = { model.service().conversations.removeVoice(person.id) }) { Text("목소리만 지우기") }
+                    if (person.samples.isNotEmpty() || person.autoSamples.isNotEmpty() || person.autoPending.isNotEmpty())
+                        TextButton(onClick = { model.service().conversations.removeVoice(person.id) }) { Text("목소리만 지우기") }
+                    if (person.autoSamples.isNotEmpty() || person.autoPending.isNotEmpty())
+                        TextButton(onClick = { model.service().conversations.clearAutoSamples(person.id) }) { Text("자동 학습분 지우기") }
                 }
             }
         }

@@ -247,7 +247,7 @@ private fun ConversationDetail(model: AppModel, record: ConversationRecord, acti
                     dismissButton = { TextButton(onClick = { confirmSelf = false }) { Text("취소") } })
                 // Channel labels (and the bone-conduction "me") are microphones, not voices: marking them all as me would be wrong.
                 val voiceLabels = record.segments.none { it.identityBasis == "channel" || it.identityBasis == "vpu" }
-                if (voiceLabels && state.people.none { it.self && it.samples.isNotEmpty() } && labels.size > 1 && unnamed.isNotEmpty()) OutlinedCard(Modifier.fillMaxWidth()) {
+                if (voiceLabels && state.people.none { it.self && it.references.isNotEmpty() } && labels.size > 1 && unnamed.isNotEmpty()) OutlinedCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("혼자 말했는데 여러 사람으로 나뉘었나요?", style = MaterialTheme.typography.titleSmall)
                         Note("내 목소리를 등록하면 다음 기록부터 '나'로 표시됩니다.")

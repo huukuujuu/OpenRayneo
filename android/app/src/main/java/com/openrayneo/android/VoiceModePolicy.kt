@@ -23,6 +23,7 @@ internal class VoiceModePolicy {
                 val person = people.firstOrNull { it.id == segment.personId }
                 val speaker = when {
                     segment.identityBasis == "channel1_default_self" -> "본인(채널1 기본값)"
+                    segment.identityBasis == "native_wake_self" -> "본인(깨우기 대화 기본값)"
                     person != null -> person.name + if (!segment.stable) "(추정)" else ""
                     segment.speaker.isNotBlank() && segment.speaker != UNKNOWN_SPEAKER -> segment.speaker
                     else -> null

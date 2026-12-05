@@ -119,14 +119,48 @@ internal class ConversationController(private val context: Context, private val 
     private var nextBackfillAt = 0L
     private var enrollmentTarget: VoicePerson? = null
     private val manualSpeakers = mutableMapOf<String, String>()
+    // Native wake channel 1 is the wearer by policy; this enrollment-mode engine only harvests windows to refresh the self profile.
+    private var learner: SpeakerEngine? = null
+    private val learnedWindows = mutableListOf<Pair<FloatArray, Float>>()
+    // Live wake PCM queued for self learning; bounded on its own so a slow worker cannot pile up audio jobs.
+    private val learnQueued = AtomicInteger()
+    @Volatile private var learnLive = false
+    private var learnGap = false // writer thread only
+    /** Bumped by manual profile changes; PCM captured before a bump is never learned. */
+    @Volatile private var learnGeneration = 0
     private var activeSummary: Triple<String, String, String>? = null
     private val summaryJobs = ArrayDeque<Triple<String, String, String>>()
     private fun engine(channel: Int): SpeakerEngine = engines.getOrPut(channel) {
         SpeakerEngine(context, { repository.people.filter { it.mergedInto == null } },
-            { settings.read().optDouble("speakerThreshold", 0.7).toFloat() }, { begin, end -> classified(channel, begin, end) },
+            { settings.read().optDouble("speakerThreshold", SpeakerEngine.DEFAULT_THRESHOLD.toDouble()).toFloat() }, { begin, end -> classified(channel, begin, end) },
             { message -> log?.invoke("c$channel $message") })
     }
     private fun fixedSelf(channel: Int) = SpeakerChannelPolicy.fixedSelf(record!!.channelPolicy, channel) && state.mode != ConversationMode.ENROLL
+    private fun learningSelf() = state.running && !closing && record?.channelPolicy == SpeakerChannelPolicy.NATIVE_SELF && state.mode != ConversationMode.ENROLL &&
+        !replaying && config.optString(SelfVoiceLearning.KEY, "true") != "false"
+    private fun learner(): SpeakerEngine = learner ?: SpeakerEngine(context, { emptyList() }, { SpeakerEngine.DEFAULT_THRESHOLD }, { _, _ -> })
+        .also { it.reset(enrollment = true); learner = it }
+    /** A manual profile change invalidates speech buffered before it. */
+    private fun discardLearning() { learnGeneration++; learnedWindows.clear(); learner?.reset(enrollment = true) }
+    private fun learnFrom(data: FloatArray) { val engine = learner(); engine.accept(data); harvest(engine) }
+    /** Enrollment evidence is a bounded rolling window, so windows move out as soon as they appear. */
+    private fun harvest(engine: SpeakerEngine) {
+        engine.evidence.forEach { e -> e.embedding?.let { learnedWindows += it to (e.endMS - e.beginMS) / 1000f } }
+        engine.evidence.clear()
+    }
+    /** Called once a wake round's audio is complete; transcription never waits for it. */
+    private fun learnSelf() {
+        val engine = learner ?: return
+        engine.flush(); harvest(engine); engine.reset(enrollment = true)
+        if (learnedWindows.isEmpty()) return
+        val windows = learnedWindows.toList(); learnedWindows.clear()
+        try {
+            val outcome = repository.learnSelf(windows)
+            log?.invoke("자기 목소리 학습: 구간 ${windows.size}개 중 ${outcome.accepted}개 반영" + (if (outcome.bootstrapped) ", 프로필 새로 만듦" else "") +
+                (if (outcome.pendingSeconds > 0) ", 대기 ${"%.1f".format(outcome.pendingSeconds)}초" else ""))
+            publish(state.copy(people = repository.people))
+        } catch (error: Exception) { publish(state.copy(error = "내 목소리 자동 갱신 실패: ${error.message}")) }
+    }
     /** No speaker engine on this channel: its sentences are labeled by channel (or as the wearer, see [fixedSelf]). */
     private fun fixedChannel(channel: Int) = SpeakerChannelPolicy.channelOnly(record!!.channelPolicy, channel) && state.mode != ConversationMode.ENROLL
     private fun lanes() = 1..(record?.audioChannels ?: 1)
@@ -171,9 +205,11 @@ internal class ConversationController(private val context: Context, private val 
         check(!state.running && !closing) { "먼저 현재 기록을 중지하세요" }; check(state.modelReady) { state.error ?: "음성 모델이 아직 준비되지 않음" }
         val cfg = settings.read(); val token = ++generation
         gating = source == ConversationSource.ALWAYS_ON && cfg.optString("glassesVoiceGate", "true") != "false"
+        learnLive = mode != ConversationMode.ENROLL && source == ConversationSource.NATIVE && cfg.optString(SelfVoiceLearning.KEY, "true") != "false"
         writer.post { gate.reset(); phoneVoice?.release(); phoneVoice = if (gating) PhoneVoiceDetector(context) else null }
         publish(state.copy(activeRecord = null, running = true, stopping = false, mode = mode, source = source, segments = emptyList(), error = null,
             status = if (mode == ConversationMode.ENROLL) "등록은 지정 채널의 본인 목소리만 수집합니다" else if (source == ConversationSource.REALTIME) "2채널 유지: 채널 1은 기본 본인, 채널 2는 채널로만 구분"
+                else if (source == ConversationSource.NATIVE) "깨우기 대화: 이번 대화는 기본 본인"
                 else if (source == ConversationSource.ALWAYS_ON) "채널 1/2로 구분하고 골전도 표시가 있는 말은 본인으로 표시" else "채널로만 구분",
             enrollmentSeconds = 0f, enrollmentReady = false, enrollmentCanConfirm = false, enrollmentTotalSeconds = 0f, decodedSeconds = 0.0))
         worker.post {
@@ -205,6 +241,8 @@ internal class ConversationController(private val context: Context, private val 
         val policy = if (recovering) old.channelPolicy else SpeakerChannelPolicy.policy(state.source, channels)
         record = old.copy(audioChannels = channels, channelPolicy = policy)
         if (SpeakerChannelPolicy.fixedSelf(policy, 1) && state.mode != ConversationMode.ENROLL) repository.ensureSelf()
+        // Load the learner with the channels, not inside the first wake round's audio path.
+        if (learningSelf()) learner()
         val needed = if (state.mode == ConversationMode.ENROLL) listOf(enrollmentChannel) else (1..channels).filterNot(::fixedChannel)
         engines.keys.filter { it !in needed }.toList().forEach { engines.remove(it)?.close() }
         needed.forEach { channel -> engine(channel).reset(laneStarts[channel]?.times(1000)?.div(16000) ?: 0,
@@ -232,6 +270,22 @@ internal class ConversationController(private val context: Context, private val 
                 val pcm = ConversationPCM(if (count == 2) listOf(resamplers[0].convert(left), resamplers[1].convert(second)) else listOf(resamplers[0].convert(left)))
                 val start = samples
                 if (savingAudio) recordings.appendChannels(pcm)
+                // Self learning follows the live wake audio itself, so a missing ASR key or backlog does not starve it.
+                // Snapshot at arrival: PCM captured before a manual profile change must not be learned after it.
+                val learning = learnGeneration
+                if (learnLive && learnQueued.get() >= 30 * 16000) learnGap = true
+                else if (learnLive) {
+                    // A dropped stretch splits utterances: the learner closes the current one before continuing.
+                    val lane = pcm.channels[0]; val gap = learnGap; learnGap = false; learnQueued.addAndGet(lane.size)
+                    worker.post {
+                        try {
+                            if (token == generation && learning == learnGeneration && learningSelf()) {
+                                if (gap) learner?.let { it.flush(); harvest(it); it.reset(enrollment = true) }
+                                learnFrom(lane)
+                            }
+                        } finally { learnQueued.addAndGet(-lane.size) }
+                    }
+                }
                 // Only the live ASR/speaker path is gated; the saved recording stays raw for later backfill.
                 // Speech = the glasses flag it or the phone's detector hears it; silent chunks reach the speaker engine as zeros.
                 val speech = if (gating) gate.speech(pcm.frames) or (phoneVoice?.speech(pcm) == true) else null
@@ -383,12 +437,14 @@ internal class ConversationController(private val context: Context, private val 
         writer.post { val base = samples; worker.post {
             if (token != generation || !state.running || closing) return@post
             record = record?.let { it.copy(audioAnchors = it.audioAnchors.filter { a -> a.offsetMS != base / 16 } + AudioAnchor(base / 16, receivedAt)) }; saveRecord()
+            learnSelf()
             if (liveBackfill) return@post
             engines.values.forEach { it.beginRound(base / 16) }; drainSentences(); finishRounds(); roundId = wakeId; roundBaseMS = base / 16
             lanes().forEach { laneStarts[it] = base }; preroll.clear()
         } }
     }
     fun endRound() { writer.post { worker.post {
+        if (state.running && !closing) learnSelf()
         if (state.running && !closing && !liveBackfill) { engines.values.forEach { it.flush() }; drainSentences(); finishRounds(); drainAgent() }
     } } }
     fun transportError(message: String) = fail(message, generation)
@@ -429,7 +485,8 @@ internal class ConversationController(private val context: Context, private val 
             val precise = !channelLabel && sentence.words.isNotEmpty() && sentence.words.joinToString("") { it.text } == sentence.text && sentence.words.all { it.endMS > it.beginMS }
             val units = if (precise) sentence.words.mapIndexed { i, word -> sentence.copy(id = "${sentence.id}:$i", text = word.text, beginMS = word.beginMS, endMS = word.endMS, words = listOf(word)) } else listOf(sentence)
             units.forEach { unit ->
-                val match = if (channelSelf) SpeakerEngine.Assignment(speaker = "c1:$SELF_SPEAKER", personId = self!!.id, stable = true, reason = "2채널 정책: 채널 1은 기본 본인")
+                val match = if (channelSelf) SpeakerEngine.Assignment(speaker = "c1:$SELF_SPEAKER", personId = self!!.id, stable = true,
+                    reason = if (record!!.channelPolicy == SpeakerChannelPolicy.NATIVE_SELF) "깨우기 대화 정책: 기본 본인" else "2채널 정책: 채널 1은 기본 본인")
                     else if (channelLabel) vpuShare?.takeIf { it >= vpuSelfShare() }?.let { share ->
                         SpeakerEngine.Assignment(speaker = "c$channel:$SELF_SPEAKER", personId = repository.ensureSelf().id, stable = true,
                             reason = "골전도(VPU) 표시 ${(share * 100).toInt()}%: 본인")
@@ -438,7 +495,7 @@ internal class ConversationController(private val context: Context, private val 
                     else engine(channel).assignment(unit.beginMS, unit.endMS, wordLevel = precise)
                 val manual = manualSpeakers[match.speaker]
                 val person = manual ?: match.personId ?: record!!.speakerPeople[match.speaker].takeIf { match.stable && !match.mixed }
-                val basis = when { manual != null -> "manual"; channelSelf -> "channel1_default_self"; channelLabel -> if (match.personId != null) "vpu" else "channel"; match.mixed -> "mixed"; person != null -> "voiceprint"; else -> "unknown" }
+                val basis = when { manual != null -> "manual"; channelSelf -> SpeakerChannelPolicy.selfBasis(record!!.channelPolicy); channelLabel -> if (match.personId != null) "vpu" else "channel"; match.mixed -> "mixed"; person != null -> "voiceprint"; else -> "unknown" }
                 val attributed = unit.copy(speaker = if (match.mixed) "c$channel:$MIXED_SPEAKER" else match.speaker, personId = if (match.mixed) null else person,
                     stable = match.stable, mixed = match.mixed, candidates = match.candidates, matchScore = match.score, matchReason = match.reason, identityBasis = basis,
                     timelineAt = record!!.timelineAt(unit.beginMS), timelineEndAt = record!!.timelineAt((unit.endMS - 1).coerceAtLeast(unit.beginMS)) + 1,
@@ -577,7 +634,7 @@ internal class ConversationController(private val context: Context, private val 
                 val pending = if (liveBackfill) deferredProcessing || tailSamples < count else deferredProcessing || record?.processingPending == true
                 record = record?.copy(audioSamples = count, audioPending = false, endedAt = record?.endedAt ?: System.currentTimeMillis(), processingPending = pending)
                 tail?.close(); tail = null; liveBackfill = false
-                engines.values.forEach { it.flush() }; drainSentences(); finishRounds()
+                engines.values.forEach { it.flush() }; drainSentences(); finishRounds(); learnSelf()
                 if (rounds.isEmpty()) completeStop() else {
                     val token = generation
                     drainTimeout = Runnable { if (token == generation && closing) { cancelASR(); replayFailed = replaying; deferredProcessing = true; record = record?.copy(processingPending = true); completeStop("미완료 채널은 나중에 원본 오디오에서 보충합니다") } }
@@ -589,6 +646,7 @@ internal class ConversationController(private val context: Context, private val 
     private fun completeStop(message: String = "모든 원본 오디오와 채널별 완료된 발화를 저장함") {
         drainTimeout?.let(worker::removeCallbacks); drainTimeout = null; quickStop = false
         tail?.close(); tail = null; engines.values.forEach { it.flush() }; drainSentences()
+        learnSelf(); learner?.close(); learner = null; learnedWindows.clear()
         if (replaying && replayReadComplete && !replayFailed && !deferredProcessing) record = record?.copy(processingPending = false)
         else if (replaying) { record = record?.copy(processingPending = true); nextBackfillAt = System.currentTimeMillis() + 60_000 }
         if (pendingSentences.isNotEmpty()) record = record?.copy(processingPending = true)
@@ -627,8 +685,15 @@ internal class ConversationController(private val context: Context, private val 
         check(state.running && state.mode == ConversationMode.ENROLL && !closing)
         engine(enrollmentChannel).flush(); val assessment = engine(enrollmentChannel).enrollment()
         check(assessment.ready || confirmAllSamples && assessment.confirmationVectors.isNotEmpty()) { assessment.message }
-        val person = (enrollmentTarget ?: VoicePerson(name = name, self = self, contactUri = contactUri)).copy(name = name, self = self,
-            contactUri = contactUri, samples = if (assessment.ready) assessment.vectors else assessment.confirmationVectors, unnamed = false)
+        var stored = enrollmentTarget?.let { target -> repository.people.firstOrNull { it.id == target.id } ?: target }
+        // The target may have been merged while recording; save onto the profile that is still active.
+        while (stored?.mergedInto != null) stored = repository.people.firstOrNull { it.id == stored!!.mergedInto } ?: break
+        // A profile reached through a merge keeps its own current name and contact; only the voice fields change.
+        val merged = stored != null && enrollmentTarget != null && stored.id != enrollmentTarget!!.id
+        val person = (stored ?: VoicePerson(name = name, self = self, contactUri = contactUri)).copy(name = if (merged) stored!!.name else name, self = self,
+            contactUri = if (merged) stored!!.contactUri else contactUri, samples = if (assessment.ready) assessment.vectors else assessment.confirmationVectors,
+            unnamed = false, autoPending = emptyList())
+        discardLearning()
         repository.savePerson(person); publish(state.copy(people = repository.people, status = "${person.name}의 목소리가 이 기기에 저장됨")); stop()
     } }
     fun bind(recordId: String, speakerLabel: String, person: VoicePerson, rememberVoice: Boolean) { worker.post {
@@ -640,7 +705,8 @@ internal class ConversationController(private val context: Context, private val 
         applyCorrection(mapOf(recordId to old.segments.filter { it.speaker == speakerLabel }.map { it.id }.toSet()), person.id)
     } }
     fun correctSpeaker(recordId: String, ids: Set<String>, personId: String?, person: VoicePerson? = null) { worker.post {
-        person?.let(repository::savePerson); applyCorrection(mapOf(recordId to ids), personId)
+        // Only a newly created person is stored here; an existing row from UI state may be stale (e.g. auto samples learned since).
+        person?.takeIf { p -> repository.people.none { it.id == p.id } }?.let(repository::savePerson); applyCorrection(mapOf(recordId to ids), personId)
     } }
     fun correctSpeakers(selection: Map<String, Set<String>>, personId: String?) { worker.post { applyCorrection(selection, personId) } }
     private fun applyCorrection(selection: Map<String, Set<String>>, personId: String?) {
@@ -653,6 +719,7 @@ internal class ConversationController(private val context: Context, private val 
         publish(state.copy(people = repository.people))
     } }
     fun mergePeople(sourceIds: Set<String>, targetId: String, recordIds: Set<String>) { worker.post {
+        discardLearning()
         repository.mergePeople(sourceIds, targetId, recordIds)
         record?.let { active -> record = repository.records.firstOrNull { it.id == active.id } ?: active }
         publish(state.copy(records = repository.records, people = repository.people))
@@ -674,7 +741,8 @@ internal class ConversationController(private val context: Context, private val 
     fun correctMemory(recordId: String, memoryId: String, subject: String, text: String) { worker.post {
         repository.correctMemory(recordId, memoryId, subject, text); publish(state.copy(records = repository.records))
     } }
-    fun removeVoice(id: String) { worker.post { repository.removeVoice(id); publish(state.copy(people = repository.people)) } }
+    fun removeVoice(id: String) { worker.post { discardLearning(); repository.removeVoice(id); publish(state.copy(people = repository.people)) } }
+    fun clearAutoSamples(id: String) { worker.post { discardLearning(); repository.clearAutoSamples(id); publish(state.copy(people = repository.people)) } }
     private fun day(time: Long) = Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).toLocalDate().toString()
     private fun summaryConfigured() = settings.read().let { MobileModelEndpoint.isConfigured(it.optString("modelUrl"), it.optString("modelName"), it.optString("modelKey")) }
     fun summarize(recordId: String) { worker.post { enqueueSummary(recordId, "manual") } }
@@ -803,7 +871,7 @@ internal class ConversationController(private val context: Context, private val 
         worker.removeCallbacks(maintenance)
         if (state.running && !closing) stop()
         writer.post { phoneVoice?.release(); phoneVoice = null; worker.post {
-            generation++; cancelASR(); tail?.close(); catchUpVoice?.release(); catchUpVoice = null; engines.values.forEach { it.close() }; engines.clear(); summarizer.close(); inference.shutdownNow()
+            generation++; cancelASR(); tail?.close(); catchUpVoice?.release(); catchUpVoice = null; engines.values.forEach { it.close() }; engines.clear(); learner?.close(); learner = null; summarizer.close(); inference.shutdownNow()
             writerThread.quitSafely(); thread.quitSafely()
         } }
     }

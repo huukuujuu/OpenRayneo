@@ -31,7 +31,7 @@ internal object SettingFixes {
     data class Group(val title: String, val fixes: List<Fix>)
 
     private fun int(unit: String): (Double) -> String = { "${it.roundToInt()}$unit" }
-    val speaker = Knob("speakerThreshold", 0.7, 0.5, 0.9, show = { "%.2f".format(it) })
+    val speaker = Knob("speakerThreshold", SpeakerEngine.DEFAULT_THRESHOLD.toDouble(), 0.4, 0.9, show = { "%.2f".format(it) })
     val margin = Knob("selfVoiceMarginDb", 6.0, 1.0, 20.0, fromOff = 10.0, show = { if (it == 0.0) "끔" else "${it.roundToInt()} dB" })
     val floor = Knob("selfVoiceFloorDb", -50.0, -70.0, -20.0, show = int(" dBFS"))
     val hold = Knob("selfVoiceHoldMs", 300.0, 0.0, 1000.0, show = int(" ms"))

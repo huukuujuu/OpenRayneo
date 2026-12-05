@@ -260,8 +260,15 @@ internal class AppModel(application: Application) : AndroidViewModel(application
     fun connect(device: RayneoConnection.Device, diagnostic: Boolean) = attempt {
         service().connect(device, diagnostic)
         deviceName = device.name
-        preferences.edit().putString("deviceName", deviceName).apply()
+        // Classic address: scan results carry it in manufacturer data, bonded entries are the classic device itself.
+        lastGlassesAddress = device.classicAddress ?: device.bluetooth.address
+        preferences.edit().putString("deviceName", deviceName).putString("lastGlassesAddress", lastGlassesAddress).apply()
     }
+
+    /** Address of the glasses last connected here; switching back from the official app reconnects only to these. */
+    var lastGlassesAddress by mutableStateOf(preferences.getString("lastGlassesAddress", "") ?: "")
+        private set
+    var switchingApps by mutableStateOf(false)
 
     fun saveConfig(values: Map<String, String>) = attempt {
         val old = settings.read()
@@ -322,7 +329,7 @@ internal class AppModel(application: Application) : AndroidViewModel(application
     companion object {
         val configurationKeys = listOf("modelUrl", "modelName", "modelKey", "mobileAgentBackend", "localAgentPort", "codexUrl", "codexCwd", "codexToken",
             "asrEngine", "asrKey", "asrUrl", "asrModelWake", "asrModelLive", "asrLanguage", "decisionKey", "decisionUrl", "decisionModel", "nativeAutoAnswer", "audioChannel",
-            "speakerThreshold", "voiceRoutingPrompt", "memoryPrompt", "memoryAutoSummary", "answerClearSeconds", "nativeIdleCloseSeconds", "answerMaxChars", "saveMeetingAudio", "glassesVoiceGate", "selfVoiceMarginDb", "selfVoiceFloorDb", "selfVoiceHoldMs", "bargeInLevelDb", "bargeInMinMs", "asrKeepLoaded", "asrModelBatch", "vpuSelfShare", "alwaysOnDual")
+            "speakerThreshold", "selfVoiceAutoLearn", "voiceRoutingPrompt", "memoryPrompt", "memoryAutoSummary", "answerClearSeconds", "nativeIdleCloseSeconds", "answerMaxChars", "saveMeetingAudio", "glassesVoiceGate", "selfVoiceMarginDb", "selfVoiceFloorDb", "selfVoiceHoldMs", "bargeInLevelDb", "bargeInMinMs", "asrKeepLoaded", "asrModelBatch", "vpuSelfShare", "alwaysOnDual")
     }
 
     fun send(source: AnswerSource) = attempt {

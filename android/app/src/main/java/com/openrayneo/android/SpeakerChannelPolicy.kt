@@ -13,11 +13,18 @@ internal object SpeakerChannelPolicy {
     /** Realtime two-channel now: channel 1 the wearer, channel 2 labeled by channel. */
     const val DUAL_CHANNEL = "dual_channel1_self_channel2"
     const val CHANNEL_ONLY = "channel_only"
+    /** Native wake rounds: only the wearer says the wake word, so channel 1 is the wearer (user decision 2026-11-20, upstream). */
+    const val NATIVE_SELF = "native_wake_self"
     const val FULL_SPEAKER = "full_speaker"
-    fun policy(source: ConversationSource, channels: Int) = if (source == ConversationSource.REALTIME && channels == 2) DUAL_CHANNEL else CHANNEL_ONLY
-    fun fixedSelf(policy: String, channel: Int) = (policy == DUAL_SELF || policy == DUAL_CHANNEL) && channel == 1
+    fun policy(source: ConversationSource, channels: Int) = when {
+        source == ConversationSource.REALTIME && channels == 2 -> DUAL_CHANNEL
+        source == ConversationSource.NATIVE -> NATIVE_SELF
+        else -> CHANNEL_ONLY
+    }
+    fun fixedSelf(policy: String, channel: Int) = (policy == DUAL_SELF || policy == DUAL_CHANNEL || policy == NATIVE_SELF) && channel == 1
     /** The channel alone names the speaker: no voiceprint engine runs on it. */
-    fun channelOnly(policy: String, channel: Int) = policy == DUAL_CHANNEL || policy == CHANNEL_ONLY || fixedSelf(policy, channel)
+    fun channelOnly(policy: String, channel: Int) = policy == DUAL_CHANNEL || policy == CHANNEL_ONLY || policy == NATIVE_SELF || fixedSelf(policy, channel)
+    fun selfBasis(policy: String) = if (policy == NATIVE_SELF) "native_wake_self" else "channel1_default_self"
 }
 internal data class ConversationPCM(val channels: List<FloatArray>) {
     val frames get() = channels.firstOrNull()?.size ?: 0

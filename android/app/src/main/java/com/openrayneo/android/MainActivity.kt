@@ -14,6 +14,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 internal class MainActivity : ComponentActivity() {
@@ -145,12 +149,56 @@ internal class MainActivity : ComponentActivity() {
                                             RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                                             RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
                                         )
-                                        .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+                                        .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
                                 )
                             }
                         },
+                        switchOfficialApp = { official -> switchGlassesApp(official) },
                     ),
                 )
+            }
+        }
+    }
+
+    /**
+     * Hands the glasses to the official RayNeo app (or takes them back) without unpairing.
+     * Only one app can hold the link, so the current one releases it first.
+     */
+    private fun switchGlassesApp(official: Boolean) {
+        if (model.switchingApps) return
+        if (!official && !model.bluetoothAllowed) {
+            model.error = "안경에 연결하려면 근처 기기 권한이 필요합니다. 설정에서 먼저 허용해 주세요."
+            return
+        }
+        val launch = if (official) AppSwitcher.findOfficialLaunchIntent(packageManager) else null
+        if (official && launch == null) {
+            model.error = "RayNeo 공식 앱이 설치되어 있지 않습니다."
+            return
+        }
+        model.switchingApps = true
+        lifecycleScope.launch {
+            try {
+                if (official) {
+                    model.attempt { model.service().disconnect() }
+                    val released = withTimeoutOrNull(8000) {
+                        while (model.state.glasses.link.phase != LinkPhase.DISCONNECTED || model.state.glasses.disconnecting) delay(100)
+                    } != null
+                    if (!released) { model.error = "안경 연결을 놓지 못했습니다. '연결 해제'를 누른 뒤 다시 시도하세요."; return@launch }
+                    model.attempt { startActivity(launch!!); model.notice = "안경 연결을 놓고 공식 앱으로 넘겼습니다. 페어링은 그대로입니다." }
+                } else if (model.state.glasses.link.phase == LinkPhase.FULL) {
+                    model.notice = "이미 안경에 연결되어 있습니다."
+                } else {
+                    val listed = runCatching { model.service().connection.showBonded() }
+                    if (listed.isFailure) { model.error = listed.exceptionOrNull()?.message ?: "저장된 안경을 불러오지 못했습니다"; return@launch }
+                    delay(600)
+                    val saved = model.lastGlassesAddress
+                    val choices = model.state.devices
+                    val selected = if (saved.isNotBlank()) choices.firstOrNull { (it.classicAddress ?: it.bluetooth.address) == saved } else choices.singleOrNull()
+                    if (selected != null) model.connect(selected, false)
+                    else model.notice = "지난번 안경을 찾지 못했습니다. 공식 앱에서 연결을 끊었는지 확인한 뒤 '연결'에서 직접 골라 주세요."
+                }
+            } finally {
+                model.switchingApps = false
             }
         }
     }
@@ -182,4 +230,6 @@ internal data class UiActions(
     val openGaode: () -> Unit,
     val importConfig: () -> Unit,
     val voice: (AnswerSource) -> Unit,
+    /** true: release the glasses and open the official RayNeo app; false: take the saved glasses back. */
+    val switchOfficialApp: (Boolean) -> Unit,
 )

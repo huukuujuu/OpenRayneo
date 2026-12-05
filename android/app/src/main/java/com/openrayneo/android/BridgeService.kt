@@ -286,9 +286,20 @@ internal class BridgeService : Service() {
             stopAfterDisconnect = true
             disconnect()
         } else {
-            startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                if (PhoneLocation.allowed(this)) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
-            foreground = true
+            // Android 14+ rejects a connectedDevice foreground service without BLUETOOTH_CONNECT.
+            if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                onLog("근처 기기 권한이 없어 연결 서비스를 시작하지 못함")
+                foreground = false
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                if (PhoneLocation.allowed(this)) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+            runCatching { startForeground(1, notification(), types); foreground = true }.onFailure {
+                onLog("연결 서비스 시작 실패: ${it.javaClass.simpleName}")
+                foreground = false
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
@@ -387,6 +398,7 @@ internal class BridgeService : Service() {
     }
     fun connect(device: RayneoConnection.Device, bleOnly: Boolean) {
         check(!ready && !state.disconnecting) { "먼저 현재 연결을 끊으세요" }
+        check(checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED) { "먼저 근처 기기 권한을 허용하세요" }
         startForegroundService(Intent(this, BridgeService::class.java))
         dispatch(GlassesEvent.BeginConnection)
         runCatching { supervisor.connect(device, bleOnly) }.onFailure {
@@ -859,7 +871,7 @@ internal class BridgeService : Service() {
             method == "GET" && path in setOf("/v1/records", "/v1/conversations") || method == "POST" && path == "/v1/records/query" ->
                 JSONObject().put("items", repository.query(args.optLong("from", Long.MIN_VALUE), args.optLong("to", Long.MAX_VALUE), args.optString("recordId"), args.optString("text")))
             method == "GET" && path.startsWith("/v1/conversations/") -> JSONObject().put("items", repository.query(id = path.substringAfterLast('/')))
-            method == "GET" && path == "/v1/records/people" -> JSONObject().put("items", org.json.JSONArray(repository.people.map { it.json().apply { remove("samples") } }))
+            method == "GET" && path == "/v1/records/people" -> JSONObject().put("items", org.json.JSONArray(repository.people.map { it.publicJson() }))
             method == "POST" && path == "/v1/records/derived" -> {
                 val item = RecordDerived.parse(body)
                 check(repository.applyDerived(item)) { "기록이 없습니다" }; conversations.refreshRecords()

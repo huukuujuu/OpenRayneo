@@ -15,6 +15,8 @@ internal class SpeakerEngine(context: Context, private val people: () -> List<Vo
     private val log: (String) -> Unit = {}) {
     companion object {
         const val MODEL = "campplus-zh-16k-common/sherpa-2.0.1"
+        // Top-3 mean against <=3 s enrollment windows; same-speaker CAM++ queries measure ~0.56-0.64, others <=0.20.
+        const val DEFAULT_THRESHOLD = 0.5f
         /** Cosine at which a turn joins an existing speaker label (was 0.6 on the best single sample: one talker split into A, B, C…). */
         private const val SAME_SPEAKER = 0.5f
         /** Shortest clean speech (0.5 s at 16 kHz) whose voiceprint may join a known label. */

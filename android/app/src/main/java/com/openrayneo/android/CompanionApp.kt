@@ -293,7 +293,16 @@ private fun GlassesScreen(
                     ) {
                         Text(if (state.disconnecting) "연결 해제 중…" else "연결 해제")
                     }
-                                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { actions.switchOfficialApp(true) }, enabled = !model.switchingApps, modifier = Modifier.weight(1f)) {
+                        Text(if (model.switchingApps) "전환 중…" else "공식 앱으로")
+                    }
+                    if (!linked && !busy)
+                        TextButton(onClick = { actions.switchOfficialApp(false) }, enabled = !model.switchingApps, modifier = Modifier.weight(1f)) {
+                            Text("안경 다시 연결")
+                        }
+                }
             }
         }
         item { TodoCard(model) }
